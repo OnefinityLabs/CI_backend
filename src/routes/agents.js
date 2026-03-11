@@ -26,7 +26,7 @@ router.get('/', asyncHandler(async (req, res) => {
   if (req.user.role === 'admin') {
     const { data, error } = await supabase
       .from('agents')
-      .select('id, name, agent_id, emoji, color, created_at, last_synced_at')
+      .select('id, name, agent_id, emoji, color, platform, created_at, last_synced_at')
       // Admins do NOT receive api_key in list view (security)
       .order('created_at');
     if (error) throw Errors.database('Failed to fetch agents.', { err: error.message });
@@ -34,7 +34,7 @@ router.get('/', asyncHandler(async (req, res) => {
   } else {
     const { data, error } = await supabase
       .from('agent_access')
-      .select('agents(id, name, agent_id, emoji, color, created_at, last_synced_at)')
+      .select('agents(id, name, agent_id, emoji, color, platform, created_at, last_synced_at)')
       .eq('user_id', req.user.id);
     if (error) throw Errors.database('Failed to fetch assigned agents.', { err: error.message });
     agents = (data || []).map(r => r.agents).filter(Boolean);
@@ -47,8 +47,8 @@ router.get('/', asyncHandler(async (req, res) => {
 router.get('/:id', asyncHandler(async (req, res) => {
   const { id } = req.params;
   const fields = req.user.role === 'admin'
-    ? 'id, name, agent_id, emoji, color, created_at, last_synced_at'
-    : 'id, name, agent_id, emoji, color, created_at, last_synced_at';
+    ? 'id, name, agent_id, emoji, color, platform, created_at, last_synced_at'
+    : 'id, name, agent_id, emoji, color, platform, created_at, last_synced_at';
     // Note: api_key intentionally excluded from both — it's only used server-side
 
   const { data, error } = await supabase
@@ -75,13 +75,21 @@ router.get('/:id', asyncHandler(async (req, res) => {
 
 // ── POST /api/agents ──────────────────────────────────────────
 router.post('/', requireAdmin, asyncHandler(async (req, res) => {
-  const { name, agent_id, api_key, emoji, color } = req.body;
+  const { name, agent_id, api_key, emoji, color, platform } = req.body;
   if (!name) throw Errors.badRequest('Agent name is required.');
+
+  const agentPlatform = platform || 'elevenlabs';
+  if (!['elevenlabs', 'vapi'].includes(agentPlatform)) {
+    throw Errors.badRequest('Invalid platform. Must be "elevenlabs" or "vapi".');
+  }
+
+  // For Vapi agents, use the env-level API key if none provided
+  const agentApiKey = api_key || (agentPlatform === 'vapi' ? process.env.VAPI_API_KEY : null);
 
   const { data, error } = await supabase
     .from('agents')
-    .insert({ name, agent_id, api_key, emoji: emoji || '🤖', color: color || 'lav', created_by: req.user.id })
-    .select('id, name, agent_id, emoji, color, created_at')
+    .insert({ name, agent_id, api_key: agentApiKey, emoji: emoji || '🤖', color: color || 'lav', platform: agentPlatform, created_by: req.user.id })
+    .select('id, name, agent_id, emoji, color, platform, created_at')
     .single();
 
   if (error) throw Errors.database('Failed to create agent.', { err: error.message });
@@ -93,13 +101,19 @@ router.post('/', requireAdmin, asyncHandler(async (req, res) => {
 // ── PUT /api/agents/:id ───────────────────────────────────────
 router.put('/:id', requireAdmin, asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const { name, agent_id, api_key, emoji, color } = req.body;
+  const { name, agent_id, api_key, emoji, color, platform } = req.body;
   const updates = {};
   if (name     !== undefined) updates.name     = name;
   if (agent_id !== undefined) updates.agent_id = agent_id;
   if (api_key  !== undefined) updates.api_key  = api_key;
   if (emoji    !== undefined) updates.emoji    = emoji;
   if (color    !== undefined) updates.color    = color;
+  if (platform !== undefined) {
+    if (!['elevenlabs', 'vapi'].includes(platform)) {
+      throw Errors.badRequest('Invalid platform. Must be "elevenlabs" or "vapi".');
+    }
+    updates.platform = platform;
+  }
 
   if (!Object.keys(updates).length) throw Errors.badRequest('No fields to update.');
 
@@ -107,7 +121,7 @@ router.put('/:id', requireAdmin, asyncHandler(async (req, res) => {
     .from('agents')
     .update(updates)
     .eq('id', id)
-    .select('id, name, agent_id, emoji, color, created_at, last_synced_at')
+    .select('id, name, agent_id, emoji, color, platform, created_at, last_synced_at')
     .single();
 
   if (error) throw Errors.database('Failed to update agent.', { err: error.message });
