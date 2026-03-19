@@ -1,7 +1,8 @@
 // src/routes/conversations.js
 // ─────────────────────────────────────────────────────────────
 //  POST /api/conversations/sync/:agentId
-//    → Syncs new conversations from ElevenLabs (delta sync).
+//    → Syncs new conversations from the agent's source platform
+//      (ElevenLabs, Vapi, etc.) using delta sync.
 //
 //  DELETE /api/conversations/reset/:agentId
 //    → Wipes all cached conversations for an agent so a full
@@ -30,7 +31,7 @@ async function getAgentForUser(agentDbId, user) {
   if (user.role === 'admin') {
     const { data, error } = await supabase
       .from('agents')
-      .select('id, name, agent_id, api_key, last_synced_at')
+      .select('id, name, agent_id, api_key, platform, last_synced_at')
       .eq('id', agentDbId)
       .single();
     if (error || !data) throw Errors.notFound('Agent not found.');
@@ -38,7 +39,7 @@ async function getAgentForUser(agentDbId, user) {
   } else {
     const { data, error } = await supabase
       .from('agent_access')
-      .select('agents(id, name, agent_id, api_key, last_synced_at)')
+      .select('agents(id, name, agent_id, api_key, platform, last_synced_at)')
       .eq('user_id', user.id)
       .eq('agent_id', agentDbId)
       .single();
@@ -60,17 +61,13 @@ router.post('/sync/:agentId', asyncHandler(async (req, res) => {
 
   const agent = await getAgentForUser(agentId, req.user);
 
-  if (!agent.api_key) {
-    throw Errors.badRequest('This agent has no API key configured. Add one in the dashboard first.');
-  }
+  // Note: api_key check is handled inside syncByPlatform per-platform
+  // (Vapi agents can use the server-level env key instead of per-agent keys)
 
   logger.info('Sync triggered', { agentId, agentName: agent.name, userId: req.user.id });
 
-  const result = await syncService.syncConversations(
-    agent.id,
-    agent.agent_id,
-    agent.api_key
-  );
+  // Use platform-aware sync dispatcher
+  const result = await syncService.syncByPlatform(agent.id, req.user);
 
   res.json({
     success: true,

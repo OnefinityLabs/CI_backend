@@ -33,6 +33,7 @@
 
 const supabase   = require('../utils/supabase');
 const elevenlabs = require('./elevenlabs');
+const vapi       = require('./vapi');
 const logger     = require('../utils/logger');
 const { Errors } = require('../utils/errors');
 
@@ -322,4 +323,316 @@ async function getConversations(agentDbId, options = {}) {
   return { conversations: data || [], total: count || 0 };
 }
 
-module.exports = { syncConversations, getConversations, buildRow };
+// ═══════════════════════════════════════════════════════════════
+//  VAPI SYNC
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Sync conversations from Vapi for a given agent.
+ * Uses ISO date-based delta sync (Vapi uses createdAtGt filter).
+ */
+async function syncVapiConversations(agentDbId, assistantId, apiKey) {
+  if (activeSyncs.has(agentDbId)) {
+    throw Errors.badRequest('A sync is already in progress for this agent. Please wait for it to finish.');
+  }
+
+  activeSyncs.add(agentDbId);
+  try {
+    return await _syncVapiInner(agentDbId, assistantId, apiKey);
+  } finally {
+    activeSyncs.delete(agentDbId);
+  }
+}
+
+async function _syncVapiInner(agentDbId, assistantId, apiKey) {
+  logger.info('Starting Vapi conversation sync', { agentDbId, assistantId });
+
+  // ── Step 1: Delta-sync checkpoint ────────────────────────
+  const { data: latest, error: latestErr } = await supabase
+    .from('conversations')
+    .select('start_time_unix')
+    .eq('agent_db_id', agentDbId)
+    .order('start_time_unix', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (latestErr) throw Errors.database('Could not read conversation cache', { err: latestErr.message });
+
+  // Convert unix timestamp to ISO for Vapi's createdAtGt filter
+  const stopBeforeISO = latest?.start_time_unix
+    ? new Date(latest.start_time_unix * 1000).toISOString()
+    : null;
+
+  logger.info('Vapi sync checkpoint', {
+    agentDbId,
+    stopBeforeISO: stopBeforeISO || 'none — first sync',
+  });
+
+  // ── Step 2: Fetch calls from Vapi ────────────────────────
+  // Vapi's list endpoint already returns full call data including
+  // transcript, costs, analysis — no separate detail fetch needed!
+  const newCalls = await vapi.fetchAllCalls(apiKey, assistantId, stopBeforeISO);
+
+  if (!newCalls.length) {
+    logger.info('Vapi sync complete — no new calls', { agentDbId });
+    const { count } = await supabase
+      .from('conversations')
+      .select('*', { count: 'exact', head: true })
+      .eq('agent_db_id', agentDbId);
+    return { newCount: 0, totalCount: count || 0, lastSyncedAt: new Date().toISOString() };
+  }
+
+  logger.info(`Processing ${newCalls.length} new Vapi calls`, { agentDbId });
+
+  // ── Step 3: For calls that might be missing full detail, fetch individually
+  const detailedCalls = [];
+  for (let i = 0; i < newCalls.length; i += DETAIL_BATCH_SIZE) {
+    const batch = newCalls.slice(i, i + DETAIL_BATCH_SIZE);
+    const results = await Promise.allSettled(
+      batch.map(c => {
+        // If the call already has messages/transcript, use it as-is
+        if (c.messages && c.messages.length > 0) {
+          return Promise.resolve(c);
+        }
+        // Otherwise fetch full detail
+        return vapi.fetchCallDetail(apiKey, c.id);
+      })
+    );
+
+    for (let j = 0; j < results.length; j++) {
+      const r = results[j];
+      if (r.status === 'fulfilled' && r.value) {
+        detailedCalls.push(r.value);
+      } else {
+        logger.warn('Failed to process Vapi call', {
+          callId: batch[j].id,
+          reason: r.reason?.message || 'unknown',
+        });
+        // Still push the list-level data
+        detailedCalls.push(batch[j]);
+      }
+    }
+
+    if (i + DETAIL_BATCH_SIZE < newCalls.length) {
+      await sleep(DETAIL_BATCH_DELAY_MS);
+    }
+  }
+
+  // ── Step 4: Build rows and upsert ─────────────────────────
+  const rows = detailedCalls.map(call => buildVapiRow(agentDbId, assistantId, call));
+
+  if (rows.length > 0) {
+    const sample = rows[0];
+    logger.info('Vapi sample row (first call):', {
+      conversation_id:   sample.conversation_id,
+      cost:              sample.cost,
+      has_transcript:    sample.transcript?.length > 0,
+      summary:           sample.transcript_summary ? 'present' : null,
+      end_reason:        sample.end_reason,
+      success:           sample.success_evaluation,
+    });
+  }
+
+  const { error: upsertErr } = await supabase
+    .from('conversations')
+    .upsert(rows, { onConflict: 'conversation_id' });
+
+  if (upsertErr) throw Errors.database('Failed to save Vapi conversations', { err: upsertErr.message });
+
+  // ── Step 5: Update agents.last_synced_at ──────────────────
+  await supabase
+    .from('agents')
+    .update({ last_synced_at: new Date().toISOString() })
+    .eq('id', agentDbId);
+
+  // ── Step 6: Return summary ────────────────────────────────
+  const { count: totalCount } = await supabase
+    .from('conversations')
+    .select('*', { count: 'exact', head: true })
+    .eq('agent_db_id', agentDbId);
+
+  logger.info('Vapi sync complete', { agentDbId, newCount: rows.length, totalCount });
+
+  return {
+    newCount:     rows.length,
+    totalCount:   totalCount || 0,
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
+
+// ─────────────────────────────────────────────────────────────
+/**
+ * Builds one DB row from a Vapi call object.
+ * Normalises Vapi's format to match the existing conversations table schema.
+ */
+function buildVapiRow(agentDbId, assistantId, call) {
+  // ── Timestamps ─────────────────────────────────────────────
+  const startedAt = call.startedAt ? new Date(call.startedAt) : null;
+  const endedAt   = call.endedAt   ? new Date(call.endedAt)   : null;
+  const startUnix = startedAt ? Math.floor(startedAt.getTime() / 1000) : null;
+  const durationSecs = (startedAt && endedAt)
+    ? Math.round((endedAt.getTime() - startedAt.getTime()) / 1000)
+    : null;
+
+  // ── Transcript normalisation ───────────────────────────────
+  // Vapi uses 'bot' for agent, and includes 'system' messages (the prompt)
+  // We filter out system messages and map 'bot' → 'agent'
+  const rawMessages = call.messages || call.artifact?.messages || [];
+  const transcript = rawMessages
+    .filter(m => m.role !== 'system') // Remove the system prompt
+    .map(m => ({
+      role:              m.role === 'bot' ? 'agent' : m.role,
+      message:           m.message || m.content || '',
+      time_in_call_secs: m.secondsFromStart != null ? Math.round(m.secondsFromStart) : null,
+    }));
+
+  // ── Cost extraction ────────────────────────────────────────
+  const costs       = call.costs || [];
+  const totalCost   = call.cost || call.costBreakdown?.total || costs.reduce((s, c) => s + (c.cost || 0), 0);
+  const llmCostItem = costs.find(c => c.type === 'model');
+  const llmCost     = llmCostItem?.cost || call.costBreakdown?.llm || null;
+
+  // ── Analysis ───────────────────────────────────────────────
+  const analysis = call.analysis || {};
+  const summary  = analysis.summary || call.summary || null;
+  const successEval = analysis.successEvaluation;
+
+  // ── User name extraction ───────────────────────────────────
+  const userName = extractVapiUserName(call, transcript);
+
+  // ── Performance metrics ────────────────────────────────────
+  const perfMetrics = call.artifact?.performanceMetrics || null;
+
+  return {
+    conversation_id:     call.id,
+    agent_db_id:         agentDbId,
+    agent_el_id:         assistantId,
+    platform:            'vapi',
+    status:              call.status || 'ended',
+    start_time_unix:     startUnix,
+    duration_secs:       durationSecs,
+    user_name:           userName,
+
+    // jsonb columns
+    transcript:          transcript.length ? transcript : [],
+    metadata:            {
+      type:              call.type || null,
+      endedReason:       call.endedReason || null,
+      costBreakdown:     call.costBreakdown || null,
+      performanceMetrics: perfMetrics,
+      recordingUrl:      call.recordingUrl || null,
+      stereoRecordingUrl: call.stereoRecordingUrl || null,
+      customer:          call.customer || null,
+    },
+
+    // ── Cost fields ──────────────────────────────────────────
+    cost:                totalCost != null ? Number(totalCost) : null,
+    llm_cost:            llmCost  != null ? Number(llmCost)   : null,
+    llm_price:           null, // Vapi doesn't have a separate llm_price
+
+    // ── Analysis fields ─────────────────────────────────────
+    transcript_summary:   summary,
+    primary_question:     null, // Vapi doesn't have this natively
+    kb_question_list:     null,
+    non_kb_question_list: null,
+
+    // ── Vapi-specific fields ────────────────────────────────
+    end_reason:           call.endedReason || null,
+    success_evaluation:   successEval === 'true' ? true
+                        : successEval === 'false' ? false : null,
+    recording_url:        call.recordingUrl || call.artifact?.recordingUrl || null,
+    stereo_recording_url: call.stereoRecordingUrl || call.artifact?.stereoRecordingUrl || null,
+    cost_breakdown:       call.costBreakdown || null,
+    performance_metrics:  perfMetrics,
+
+    synced_at: new Date().toISOString(),
+  };
+}
+
+/**
+ * Extract user name from Vapi call data.
+ * Vapi stores customer info in call.customer and call.metadata.
+ */
+function extractVapiUserName(call, transcript) {
+  // Check customer object
+  if (call.customer?.name) return call.customer.name;
+  if (call.customer?.number) return call.customer.number;
+
+  // Check metadata for any name-like field
+  const meta = call.metadata;
+  if (meta && typeof meta === 'object') {
+    for (const k of Object.keys(meta)) {
+      if (k.toLowerCase().includes('name') || k.toLowerCase().includes('user')) {
+        if (meta[k] && typeof meta[k] === 'string' && meta[k].length < 40) return meta[k];
+      }
+    }
+  }
+
+  // Check variableValues for user name
+  const vars = call.artifact?.variableValues || call.assistantOverrides?.variableValues;
+  if (vars && typeof vars === 'object') {
+    for (const k of Object.keys(vars)) {
+      if (k.toLowerCase().includes('name') || k.toLowerCase().includes('user')) {
+        if (typeof vars[k] === 'string' && vars[k].length < 40) return vars[k];
+      }
+    }
+  }
+
+  // Fall back to transcript greeting scan (same as ElevenLabs)
+  for (const t of (transcript || []).slice(0, 20)) {
+    if (t.role === 'agent' && t.message) {
+      const m = t.message.match(/\b(?:hey|hello|hi)\s+([A-Z][a-z]{1,30})\b/i);
+      if (m) return m[1];
+    }
+  }
+
+  return null;
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  UNIFIED SYNC DISPATCHER
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Sync conversations for any agent, automatically detecting the platform.
+ * Reads the agent record from DB to determine platform and dispatch.
+ */
+async function syncByPlatform(agentDbId, user) {
+  // Fetch agent with platform info
+  const { data: agent, error } = await supabase
+    .from('agents')
+    .select('id, name, agent_id, api_key, platform, last_synced_at')
+    .eq('id', agentDbId)
+    .single();
+
+  if (error || !agent) throw Errors.notFound('Agent not found.');
+
+  if (!agent.api_key && agent.platform !== 'vapi') {
+    throw Errors.badRequest('This agent has no API key configured. Add one in the dashboard first.');
+  }
+
+  const platform = agent.platform || 'elevenlabs';
+  logger.info('Sync dispatching by platform', { agentDbId, platform, agentName: agent.name });
+
+  switch (platform) {
+    case 'vapi': {
+      // For Vapi, use the env-level API key if agent doesn't have one
+      const apiKey = agent.api_key || process.env.VAPI_API_KEY;
+      if (!apiKey) throw Errors.badRequest('No Vapi API key configured.');
+      return syncVapiConversations(agentDbId, agent.agent_id, apiKey);
+    }
+    case 'elevenlabs':
+    default:
+      if (!agent.api_key) throw Errors.badRequest('This agent has no API key configured.');
+      return syncConversations(agentDbId, agent.agent_id, agent.api_key);
+  }
+}
+
+module.exports = {
+  syncConversations,
+  syncVapiConversations,
+  syncByPlatform,
+  getConversations,
+  buildRow,
+  buildVapiRow,
+};
