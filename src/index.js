@@ -95,6 +95,10 @@ app.get('/health', (req, res) => {
 // Sign-in and sign-up must be accessible before a session exists.
 app.use('/api/auth', requireApiSecret, authRouter);
 
+// ── POC routes (NO auth for development speed) ───────────────
+const pocRoutes = require('./routes/poc');
+app.use('/api/poc', pocRoutes);
+
 // ── All other API routes (require API secret + Supabase session) ──
 app.use('/api/', requireApiSecret);
 app.use('/api/agents',        agentsRouter);
@@ -114,7 +118,7 @@ app.use(errorHandler);
 // ── Start server ──────────────────────────────────────────────
 app.listen(PORT, '0.0.0.0', () => {
   logger.info('────────────────────────────────────────');
-  logger.info(`🚀 Agent analytics backend running on port ${PORT}`);
+  logger.info(` Agentt analytics backend running on port ${PORT}`);
   logger.info(`   Environment  : ${process.env.NODE_ENV || 'development'}`);
   logger.info(`   Supabase     : ${process.env.SUPABASE_URL}`);
   logger.info(`   CORS origins : ${allowedOrigins.join(', ') || '(none)'}`);
