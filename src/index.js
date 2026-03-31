@@ -95,9 +95,11 @@ app.get('/health', (req, res) => {
 // Sign-in and sign-up must be accessible before a session exists.
 app.use('/api/auth', requireApiSecret, authRouter);
 
-// ── POC routes (NO auth for development speed) ───────────────
-const pocRoutes = require('./routes/poc');
-app.use('/api/poc', pocRoutes);
+// ── Calls routes (NO auth for development speed) ─────────────
+const callsRoutes    = require('./routes/calls');
+const projectsRoutes = require('./routes/projects');
+app.use('/api/calls',    callsRoutes);
+app.use('/api/projects', projectsRoutes);
 
 // ── All other API routes (require API secret + Supabase session) ──
 app.use('/api/', requireApiSecret);

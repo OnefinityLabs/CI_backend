@@ -1,7 +1,7 @@
-// src/routes/poc.js
+// src/routes/calls.js
 // ─────────────────────────────────────────────────────────────
-//  POC API routes — no auth for development speed.
-//  All endpoints under /api/poc/
+//  Calls API routes — no auth for development speed.
+//  All endpoints under /api/calls/
 // ─────────────────────────────────────────────────────────────
 
 const express = require('express');
@@ -23,7 +23,7 @@ const {
   searchCalls,
   getIngestStats,
   aggregateAgent,
-} = require('../services/pocDataService');
+} = require('../services/callDataService');
 
 const {
   processAgentCalls,
@@ -37,8 +37,8 @@ const upload = multer({ dest: os.tmpdir() });
 // ═══════════════════════════════════════════════════════════════
 
 /**
- * POST /api/poc/ingest/:agentKey
- * Upload a CSV file and ingest all rows into poc_call_records
+ * POST /api/calls/ingest/:agentKey
+ * Upload a CSV file and ingest all rows into call_records
  * Content-Type: multipart/form-data
  * Body: file (CSV), tenantId (optional, defaults to 'finserve-lending')
  */
@@ -74,7 +74,7 @@ router.post('/ingest/:agentKey', upload.single('file'), asyncHandler(async (req,
 }));
 
 /**
- * POST /api/poc/process/:agentKey
+ * POST /api/calls/process/:agentKey
  * Transcribe + analyze all pending calls
  * Query params:
  *   ?limit=20    — process only N calls (for testing)
@@ -92,7 +92,7 @@ router.post('/process/:agentKey', asyncHandler(async (req, res) => {
   res.json({
     success: true,
     data: {
-      message: `Processing started for ${agentKey}. Use GET /api/poc/agent/${agentKey}/status to track progress.`,
+      message: `Processing started for ${agentKey}. Use GET /api/calls/agent/${agentKey}/status to track progress.`,
       limit,
       force,
     },
@@ -108,7 +108,7 @@ router.post('/process/:agentKey', asyncHandler(async (req, res) => {
 }));
 
 /**
- * POST /api/poc/aggregate/:agentKey
+ * POST /api/calls/aggregate/:agentKey
  * Recompute KPIs and chart data from analyzed calls
  */
 router.post('/aggregate/:agentKey', asyncHandler(async (req, res) => {
@@ -130,7 +130,7 @@ router.post('/aggregate/:agentKey', asyncHandler(async (req, res) => {
 // ═══════════════════════════════════════════════════════════════
 
 /**
- * GET /api/poc/agents
+ * GET /api/calls/agents
  * List all agents with summary KPIs
  */
 router.get('/agents', asyncHandler(async (req, res) => {
@@ -167,7 +167,7 @@ router.get('/agents', asyncHandler(async (req, res) => {
 }));
 
 /**
- * GET /api/poc/agent/:key
+ * GET /api/calls/agent/:key
  * Full detail for one agent
  */
 router.get('/agent/:key', asyncHandler(async (req, res) => {
@@ -188,7 +188,7 @@ router.get('/agent/:key', asyncHandler(async (req, res) => {
 }));
 
 /**
- * GET /api/poc/agent/:key/kpis
+ * GET /api/calls/agent/:key/kpis
  * KPI strip values
  */
 router.get('/agent/:key/kpis', asyncHandler(async (req, res) => {
@@ -209,7 +209,7 @@ router.get('/agent/:key/kpis', asyncHandler(async (req, res) => {
 }));
 
 /**
- * GET /api/poc/agent/:key/charts
+ * GET /api/calls/agent/:key/charts
  * All chart data (frontend slices for display)
  */
 router.get('/agent/:key/charts', asyncHandler(async (req, res) => {
@@ -230,24 +230,30 @@ router.get('/agent/:key/charts', asyncHandler(async (req, res) => {
 }));
 
 /**
- * GET /api/poc/agent/:key/calls
- * Paginated calls table
- * Query params: ?page=1&limit=25&direction=inbound
+ * GET /api/calls/agent/:key/calls
+ * Paginated calls table — supports KPI-driven filters
+ * Query params: ?page=1&limit=15&direction=inbound&fcr=true&repeat=true&conversion=true&callback=true
  */
 router.get('/agent/:key/calls', asyncHandler(async (req, res) => {
   const { key } = req.params;
-  const tenantId  = req.query.tenantId || 'finserve-lending';
-  const page      = parseInt(req.query.page || '1', 10);
-  const limit     = parseInt(req.query.limit || '25', 10);
-  const direction = req.query.direction || null;
+  const tenantId   = req.query.tenantId  || 'finserve-lending';
+  const page       = parseInt(req.query.page  || '1',  10);
+  const limit      = parseInt(req.query.limit || '15', 10);
+  const direction  = req.query.direction  || null;
+  const fcr        = req.query.fcr        || null;
+  const repeat     = req.query.repeat     || null;
+  const conversion = req.query.conversion || null;
+  const callback   = req.query.callback   || null;
+  const batchId    = req.query.batch      ? parseInt(req.query.batch) : null;
 
-  const result = await getCalls(key, tenantId, { page, limit, direction });
+  const result = await getCalls(key, tenantId, { page, limit, direction, fcr, repeat, conversion, callback, batchId });
 
   res.json({ success: true, data: result });
 }));
 
+
 /**
- * GET /api/poc/agent/:key/status
+ * GET /api/calls/agent/:key/status
  * Analysis progress (for frontend polling)
  */
 router.get('/agent/:key/status', asyncHandler(async (req, res) => {
@@ -260,7 +266,7 @@ router.get('/agent/:key/status', asyncHandler(async (req, res) => {
 }));
 
 /**
- * GET /api/poc/agent/:key/search
+ * GET /api/calls/agent/:key/search
  * Search conversations by keyword
  * Query params: ?q=keyword&direction=inbound&limit=20
  */
@@ -284,7 +290,7 @@ router.get('/agent/:key/search', asyncHandler(async (req, res) => {
 }));
 
 /**
- * GET /api/poc/agent/:key/stats
+ * GET /api/calls/agent/:key/stats
  * Ingest statistics (total, queued, skipped breakdown)
  */
 router.get('/agent/:key/stats', asyncHandler(async (req, res) => {
@@ -297,7 +303,7 @@ router.get('/agent/:key/stats', asyncHandler(async (req, res) => {
 }));
 
 /**
- * GET /api/poc/health
+ * GET /api/calls/health
  * POC-specific health check
  */
 router.get('/health', (req, res) => {

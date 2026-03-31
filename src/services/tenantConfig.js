@@ -6,8 +6,7 @@
 
 const configs = {
   'finserve-lending': require('../configs/finserve-lending'),
-  // Future clients — add here, zero code changes elsewhere:
- 
+  'green-fortune':    require('../configs/green-fortune'),
 };
 
 function getTenantConfig(tenantId) {

@@ -1,3 +1,53 @@
+// ═══════════════════════════════════════════════════════════════
+// QUERY FUNCTIONS — serve data to REST API
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Get analysis progress for an agent.
+ * Returns live counts directly from call_records + calls_view.
+ * No dependency on project_analytics (which requires aggregate to have run).
+ */
+async function getAnalysisStatus(agentKey, tenantId) {
+  const [
+    { count: pendingCount },
+    { count: analyzedCount },
+    { count: qualityCount },
+  ] = await Promise.all([
+    // Calls still waiting to be transcribed
+    supabase
+      .from('call_records')
+      .select('*', { count: 'exact', head: true })
+      .eq('project_key', agentKey)
+      .eq('tenant_id', tenantId)
+      .eq('transcription_status', 'pending'),
+
+    // Calls that have a completed analysis row (via the view JOIN)
+    supabase
+      .from('calls_view')
+      .select('*', { count: 'exact', head: true })
+      .eq('project_key', agentKey)
+      .eq('tenant_id', tenantId)
+      .not('analyzed_at', 'is', null),
+
+    // All quality-eligible calls (passed quality gate)
+    supabase
+      .from('call_records')
+      .select('*', { count: 'exact', head: true })
+      .eq('project_key', agentKey)
+      .eq('tenant_id', tenantId)
+      .is('skip_reason', null),
+  ]);
+
+  const pct = qualityCount > 0 ? (analyzedCount ?? 0) / qualityCount : 0;
+
+  return {
+    total_quality:  qualityCount  ?? 0,
+    total_analyzed: analyzedCount ?? 0,
+    total_pending:  pendingCount  ?? 0,
+    analysis_pct:   Math.round(pct * 100) / 100,
+  };
+}
+
 
 const fs = require('fs');
 const { parse } = require('csv-parse/sync');
@@ -144,6 +194,39 @@ function normalizeStatusValue(raw, formatName) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// DATE PARSER — handles multiple date formats from different CSV exports
+// YY/MM/DD HH:mm  → "19/03/26 11:41" (tata_new)
+// DD/MM/YYYY HH:mm → "26/03/2025 11:41"
+// ISO 8601         → already valid, pass through
+// ═══════════════════════════════════════════════════════════════
+
+function parseFlexibleDate(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+
+  // Already ISO-like (starts with 4-digit year) — pass straight to Postgres
+  if (/^\d{4}[-/]/.test(s)) return s;
+
+  // YY/MM/DD HH:mm  — e.g. "19/03/26 11:41"  (year is first two digits)
+  const yymmdd = s.match(/^(\d{2})\/(\d{2})\/(\d{2})\s+(\d{2}:\d{2})/);
+  if (yymmdd) {
+    const [, yy, mm, dd, time] = yymmdd;
+    return `20${yy}-${mm}-${dd}T${time}:00`;
+  }
+
+  // DD/MM/YYYY HH:mm — e.g. "26/03/2025 11:41"
+  const ddmmyyyy = s.match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}:\d{2})/);
+  if (ddmmyyyy) {
+    const [, dd, mm, yyyy, time] = ddmmyyyy;
+    return `${yyyy}-${mm}-${dd}T${time}:00`;
+  }
+
+  // Fallback — let Postgres try its luck
+  return s;
+}
+
+// ═══════════════════════════════════════════════════════════════
 // NORMALIZE CALL — Format-aware field mapper
 // ═══════════════════════════════════════════════════════════════
 
@@ -177,9 +260,9 @@ function normalizeCall(rawRow, formatName, fmt) {
     customer_name: get('customer_name'),
     agent_number: get('agent_number') || '',
     agent_name: get('agent_name'),
-    started_at: get('started_at'),
-    answered_at: get('answered_at'),
-    ended_at: get('ended_at'),
+    started_at: parseFlexibleDate(get('started_at')),
+    answered_at: parseFlexibleDate(get('answered_at')),
+    ended_at: parseFlexibleDate(get('ended_at')),
     duration_seconds: durationSeconds,
     recording_url: get('recording_url'),
     recording_filename: get('recording_filename'),
@@ -244,8 +327,9 @@ function qualityCheck(call) {
 // INGEST CSV — parse, normalize, quality check, upsert
 // ═══════════════════════════════════════════════════════════════
 
-async function ingestCSV(filePath, agentKey, tenantId = 'finserve-lending') {
-  logger.info(`Ingesting CSV: ${filePath} for agent=${agentKey}, tenant=${tenantId}`);
+async function ingestCSV(filePath, agentKey, tenantId = 'finserve-lending', options = {}) {
+  const { projectId = null, batchId = null } = options;
+  logger.info(`Ingesting CSV: ${filePath} for agent=${agentKey}, tenant=${tenantId}, project=${projectId}, batch=${batchId}`);
 
   const fileContent = fs.readFileSync(filePath, 'utf-8');
   const rawRows = parse(fileContent, {
@@ -263,8 +347,38 @@ async function ingestCSV(filePath, agentKey, tenantId = 'finserve-lending') {
   const { name: formatName, fmt } = detectFormat(headers);
   logger.info(`Detected CSV format: ${formatName} | Total rows: ${rawRows.length} | Headers: ${headers.length}`);
 
-  const stats = { total: 0, queued: 0, skipped: 0, errors: 0, skipReasons: {} };
+  const stats = { total: 0, queued: 0, skipped: 0, duplicates: 0, errors: 0, skipReasons: {} };
   const BATCH_SIZE = 100;
+
+  logger.info('────────────────────────────────────────────────────────────');
+  logger.info(`  INGEST START — ${rawRows.length} rows from CSV`);
+  logger.info(`    Format   : ${formatName}`);
+  logger.info(`    Batch DB : ${batchId ?? 'none'} | Project : ${projectId ?? 'none'}`);
+  logger.info('────────────────────────────────────────────────────────────');
+
+  // Pre-fetch all cx_call_ids that already exist AND are already analyzed for this tenant.
+  // These are true duplicates — same call uploaded again. We skip them so we don't
+  // overwrite the batch_id or wipe the transcription_status on an already-done call.
+  const allCallIds = rawRows
+    .map(r => normalizeCall(r, formatName, fmt)?.cx_call_id)
+    .filter(Boolean);
+
+  const { data: existingRows } = await supabase
+    .from('call_records')
+    .select('cx_call_id, transcription_status')
+    .eq('tenant_id', tenantId)
+    .in('cx_call_id', allCallIds);
+
+  // Set of call IDs that are already analyzed — safe to skip entirely
+  const alreadyAnalyzed = new Set(
+    (existingRows || [])
+      .filter(r => r.transcription_status === 'done' || r.transcription_status === 'failed')
+      .map(r => r.cx_call_id)
+  );
+
+  if (alreadyAnalyzed.size > 0) {
+    logger.info(`  Duplicate check: ${alreadyAnalyzed.size} of ${allCallIds.length} calls already analyzed — will skip them`);
+  }
 
   for (let i = 0; i < rawRows.length; i += BATCH_SIZE) {
     const chunk = rawRows.slice(i, i + BATCH_SIZE);
@@ -275,12 +389,21 @@ async function ingestCSV(filePath, agentKey, tenantId = 'finserve-lending') {
       const call = normalizeCall(rawRow, formatName, fmt);
       if (!call) { stats.errors++; continue; }
 
+      // Skip calls already analyzed in a previous batch — don't overwrite their data
+      if (alreadyAnalyzed.has(call.cx_call_id)) {
+        stats.duplicates++;
+        logger.debug(`    DUPLICATE [${call.cx_call_id}] already analyzed in a previous batch — skipping`);
+        continue;
+      }
+
       const { pass, reason, transcription_status } = qualityCheck(call);
 
       call.transcription_status = transcription_status;
       call.skip_reason = reason;
-      call.agent_key = agentKey;
+      call.project_key = agentKey;
       call.tenant_id = tenantId;
+      if (projectId !== null) call.project_id = projectId;
+      if (batchId   !== null) call.batch_id   = batchId;
 
       rows.push(call);
 
@@ -289,30 +412,45 @@ async function ingestCSV(filePath, agentKey, tenantId = 'finserve-lending') {
       } else {
         stats.skipped++;
         stats.skipReasons[reason] = (stats.skipReasons[reason] || 0) + 1;
+        logger.debug(`    SKIP [${call.cx_call_id}] reason=${reason} status=${call.status} dur=${call.duration_seconds}s url=${call.recording_url ? 'yes' : 'NO'}`);
       }
     }
 
     if (rows.length > 0) {
-      const { error } = await supabase.from('poc_call_records').upsert(rows, {
+      const { error } = await supabase.from('call_records').upsert(rows, {
         onConflict: 'cx_call_id,tenant_id',
         ignoreDuplicates: false,
       });
       if (error) {
-        logger.error(`Upsert error at batch ${Math.floor(i / BATCH_SIZE)}`, { error: error.message });
+        logger.error(`  Upsert error (rows ${i}–${i + rows.length}): ${error.message}`);
+        logger.error(`  First failing row started_at="${rows[0]?.started_at}" cx_call_id="${rows[0]?.cx_call_id}"`);
         stats.errors += rows.length;
       }
     }
 
-    // Progress log every 1000 rows
-    if (stats.total % 1000 === 0) {
-      logger.info(`Ingest progress: ${stats.total}/${rawRows.length} rows...`);
+    // Progress log every 500 rows on large files
+    if (stats.total % 500 === 0 && stats.total < rawRows.length) {
+      logger.info(`  Ingest progress: ${stats.total}/${rawRows.length} rows (queued=${stats.queued}, skipped=${stats.skipped}, duplicates=${stats.duplicates}, errors=${stats.errors})`);
     }
   }
 
   // Compute repeat contacts after all rows inserted
   await computeRepeatContacts(agentKey, tenantId);
 
-  logger.info('Ingest complete', stats);
+  logger.info('────────────────────────────────────────────────────────────');
+  logger.info('  INGEST COMPLETE');
+  logger.info(`    Total rows  : ${stats.total}`);
+  logger.info(`    Queued      : ${stats.queued}  ← new calls going to Whisper + GPT`);
+  logger.info(`    Duplicates  : ${stats.duplicates} ← already analyzed in a previous batch, safely skipped`);
+  logger.info(`    Skipped     : ${stats.skipped} ← failed quality gate (no recording, too short, etc.)`);
+  logger.info(`    Errors      : ${stats.errors}  ← DB write failures`);
+  if (Object.keys(stats.skipReasons).length > 0) {
+    logger.info('    Skip reasons:');
+    for (const [reason, count] of Object.entries(stats.skipReasons)) {
+      logger.info(`      ${reason.padEnd(30)}: ${count}`);
+    }
+  }
+  logger.info('────────────────────────────────────────────────────────────');
   return stats;
 }
 
@@ -329,9 +467,9 @@ async function computeRepeatContacts(agentKey, tenantId) {
   const thresholdDays = config.kpi_benchmarks.repeat_contact_threshold || 7;
 
   const { data: calls, error } = await supabase
-    .from('poc_call_records')
+    .from('call_records')
     .select('id, customer_number, started_at')
-    .eq('agent_key', agentKey)
+    .eq('project_key', agentKey)
     .eq('tenant_id', tenantId)
     .eq('status', 'completed')
     .not('started_at', 'is', null)
@@ -364,7 +502,7 @@ async function computeRepeatContacts(agentKey, tenantId) {
   for (let i = 0; i < updates.length; i += BATCH) {
     const chunk = updates.slice(i, i + BATCH);
     for (const u of chunk) {
-      await supabase.from('poc_call_records')
+      await supabase.from('call_records')
         .update({ is_repeat_contact: u.is_repeat_contact })
         .eq('id', u.id);
     }
@@ -374,91 +512,99 @@ async function computeRepeatContacts(agentKey, tenantId) {
   logger.info(`Repeat contacts: ${repeatCount} of ${updates.length} completed calls flagged`);
 }
 
-// ═══════════════════════════════════════════════════════════════
-// QUERY FUNCTIONS — serve data to REST API
-// ═══════════════════════════════════════════════════════════════
 
 /**
- * Get analysis progress for an agent
+ * Get analysis progress for an agent.
+ * Returns live counts directly from call_records + calls_view.
+ * No dependency on project_analytics (which requires aggregate to have run).
  */
 async function getAnalysisStatus(agentKey, tenantId) {
-  const { data: total } = await supabase
-    .from('poc_call_records')
-    .select('id', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
-    .eq('tenant_id', tenantId)
-    .eq('transcription_status', 'pending');
+  const [
+    { count: pendingCount },
+    { count: analyzedCount },
+    { count: qualityCount },
+  ] = await Promise.all([
+    // Calls still waiting to be transcribed
+    supabase
+      .from('call_records')
+      .select('*', { count: 'exact', head: true })
+      .eq('project_key', agentKey)
+      .eq('tenant_id', tenantId)
+      .eq('transcription_status', 'pending'),
 
-  const { data: analyzed } = await supabase
-    .from('poc_call_analysis')
-    .select('id', { count: 'exact', head: true })
-    .eq('tenant_id', tenantId);
+    // Calls that have a completed analysis row (via the view JOIN)
+    supabase
+      .from('calls_view')
+      .select('*', { count: 'exact', head: true })
+      .eq('project_key', agentKey)
+      .eq('tenant_id', tenantId)
+      .not('analyzed_at', 'is', null),
 
-  const { data: qualityCalls } = await supabase
-    .from('poc_call_records')
-    .select('id', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
-    .eq('tenant_id', tenantId)
-    .is('skip_reason', null);
+    // All quality-eligible calls (passed quality gate)
+    supabase
+      .from('call_records')
+      .select('*', { count: 'exact', head: true })
+      .eq('project_key', agentKey)
+      .eq('tenant_id', tenantId)
+      .is('skip_reason', null),
+  ]);
 
-  const totalQ = qualityCalls?.length ?? 0;
-  const totalA = analyzed?.length ?? 0;
-
-  // Use count from Supabase response headers
-  const { count: pendingCount } = await supabase
-    .from('poc_call_records')
-    .select('*', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
-    .eq('tenant_id', tenantId)
-    .eq('transcription_status', 'pending');
-
-  const { count: analyzedCount } = await supabase
-    .from('poc_calls_view')
-    .select('*', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
-    .eq('tenant_id', tenantId)
-    .not('analyzed_at', 'is', null);
-
-  const { count: qualityCount } = await supabase
-    .from('poc_call_records')
-    .select('*', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
-    .eq('tenant_id', tenantId)
-    .is('skip_reason', null);
-
-  const pct = qualityCount > 0 ? analyzedCount / qualityCount : 0;
+  const pct = qualityCount > 0 ? (analyzedCount ?? 0) / qualityCount : 0;
 
   return {
-    total_quality: qualityCount,
-    total_analyzed: analyzedCount,
-    total_pending: pendingCount,
-    analysis_pct: Math.round(pct * 100) / 100,
+    total_quality:  qualityCount  ?? 0,
+    total_analyzed: analyzedCount ?? 0,
+    total_pending:  pendingCount  ?? 0,
+    analysis_pct:   Math.round(pct * 100) / 100,
   };
 }
 
-/**
- * Get paginated calls for table display
- */
 async function getCalls(agentKey, tenantId, options = {}) {
-  const { page = 1, limit = 25, direction } = options;
+  const { page = 1, limit = 25, direction, fcr, repeat, conversion, callback, projectId, batchId } = options;
   const offset = (page - 1) * limit;
 
   let query = supabase
-    .from('poc_calls_view')
-    .select('cx_call_id, direction, status, customer_number, agent_name, started_at, duration_seconds, sentiment_label, sentiment_score, call_outcome, outreach_outcome, key_topic, primary_intent, customer_emotion, agent_performance, analysis_summary, transcription_status, skip_reason')
-    .eq('agent_key', agentKey)
+    .from('calls_view')
+    .select(
+      'cx_call_id, direction, status, customer_number, agent_name, started_at, ' +
+      'duration_seconds, sentiment_label, sentiment_score, call_outcome, outreach_outcome, ' +
+      'key_topic, primary_intent, customer_emotion, agent_performance, analysis_summary, ' +
+      'transcription_status, skip_reason, fcr_eligible, is_repeat_contact, ' +
+      'callback_requested, improvement_suggestions, failure_reasons, escalation_risk, ' +
+      'repeat_contact_risk, analysis_flags, analysis_confidence, transcript_labeled'
+    )
+    .eq('project_key', agentKey)
     .eq('tenant_id', tenantId)
-    .order('started_at', { ascending: false })
-    .range(offset, offset + limit - 1);
+    .order('started_at', { ascending: false });
 
+  // When viewing a specific batch, show all calls (including skipped).
+  // Otherwise, hide skipped calls for the global/legacy view.
+  if (batchId) {
+    query = query.eq('batch_id', batchId);
+  } else {
+    query = query.is('skip_reason', null);
+  }
+  if (projectId) query = query.eq('project_id', projectId);
+
+  // Direction filter
   if (direction) query = query.eq('direction', direction);
 
-  const { data, error, count } = await query;
-  if (error) throw error;
+  // KPI filters — for fcr/repeat, restrict to LLM-analyzed calls only
+  // (analyzed_at IS NOT NULL means the call has gone through the pipeline)
+  if (fcr === 'true') {
+    query = query.eq('fcr_eligible', true).not('analyzed_at', 'is', null);
+  }
+  if (repeat === 'true') {
+    query = query.eq('is_repeat_contact', true).not('analyzed_at', 'is', null);
+  }
+  if (conversion === 'true') query = query.eq('outreach_outcome', 'interested');
+  if (callback   === 'true') query = query.eq('callback_requested', true);
 
-  // Format for display
-  const { formatInZone } = require('date-fns-tz');
-  const IST = 'Asia/Kolkata';
+  // Apply pagination AFTER all filters
+  query = query.range(offset, offset + limit - 1);
+
+  const { data, error } = await query;
+  if (error) throw error;
 
   const calls = (data || []).map(call => {
     const dMin = Math.floor(call.duration_seconds / 60);
@@ -469,49 +615,79 @@ async function getCalls(agentKey, tenantId, options = {}) {
     if (call.started_at) {
       try {
         const d = new Date(call.started_at);
-        const now = new Date();
-        const isToday = d.toDateString() === now.toDateString();
-        if (isToday) {
-          timeStr = `Today, ${formatInZone(d, IST, 'h:mm a')}`;
+        const timeFmt = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Kolkata',
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true
+        }).format(d);
+
+        const nowISTDate  = new Date().toLocaleDateString('en-US', { timeZone: 'Asia/Kolkata' });
+        const callISTDate = d.toLocaleDateString('en-US',          { timeZone: 'Asia/Kolkata' });
+
+        if (nowISTDate === callISTDate) {
+          timeStr = `Today, ${timeFmt}`;
         } else {
-          timeStr = formatInZone(d, IST, 'MMM d, h:mm a');
+          const dateFmt = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Kolkata',
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric'
+          }).format(d);
+          timeStr = `${dateFmt}, ${timeFmt}`;
         }
-      } catch {
+      } catch (err) {
         timeStr = call.started_at;
       }
     }
 
     const displayId = `F-${call.cx_call_id}`;
-    const outcome = call.direction === 'outbound' ? call.outreach_outcome : call.call_outcome;
+    const outcome   = call.direction === 'outbound' ? call.outreach_outcome : call.call_outcome;
 
     return {
-      id: displayId,
-      time: timeStr,
-      duration: durationStr,
-      direction: call.direction,
-      outcome: outcome || call.status,
-      sentiment: call.sentiment_label || null,
-      sentimentScore: call.sentiment_score,
-      topic: call.key_topic || '',
-      intent: call.primary_intent || null,
-      emotion: call.customer_emotion || null,
-      agentPerf: call.agent_performance || null,
-      summary: call.analysis_summary || null,
-      transcriptionStatus: call.transcription_status,
+      id:                    displayId,
+      time:                  timeStr,
+      duration:              durationStr,
+      direction:             call.direction,
+      outcome:               outcome || call.status,
+      sentiment:             call.sentiment_label   || null,
+      sentimentScore:        call.sentiment_score,
+      topic:                 call.key_topic         || '',
+      intent:                call.primary_intent    || null,
+      emotion:               call.customer_emotion  || null,
+      agentPerf:             call.agent_performance || null,
+      summary:               call.analysis_summary  || null,
+      transcriptionStatus:   call.transcription_status,
+      // Detail panel fields
+      fcrEligible:           call.fcr_eligible            ?? null,
+      isRepeatContact:       call.is_repeat_contact       ?? false,
+      callbackRequested:     call.callback_requested      ?? null,
+      escalationRisk:        call.escalation_risk         ?? null,
+      repeatContactRisk:     call.repeat_contact_risk     ?? null,
+      improvementSuggestions: Array.isArray(call.improvement_suggestions) ? call.improvement_suggestions : [],
+      failureReasons:        Array.isArray(call.failure_reasons)  ? call.failure_reasons  : [],
+      flags:                 Array.isArray(call.analysis_flags)   ? call.analysis_flags   : [],
+      agentName:             call.agent_name        || null,
+      customerNumber:        call.customer_number   || null,
+      // analysis_confidence — added after SQL migration (safe null fallback until then)
+      analysisConfidence:    call.analysis_confidence ?? null,
+      // Speaker-labeled transcript turns — null if diarization didn't run
+      transcriptLabeled:     Array.isArray(call.transcript_labeled) ? call.transcript_labeled : null,
     };
   });
 
   return { calls, page, limit };
 }
 
+
 /**
  * Get KPIs for an agent (read from pre-computed analytics table)
  */
 async function getKpis(agentKey, tenantId) {
   const { data, error } = await supabase
-    .from('poc_agent_analytics')
+    .from('project_analytics')
     .select('*')
-    .eq('agent_key', agentKey)
+    .eq('project_key', agentKey)
     .eq('tenant_id', tenantId)
     .single();
 
@@ -544,9 +720,9 @@ async function searchCalls(agentKey, tenantId, query, options = {}) {
   const { direction, limit = 20 } = options;
 
   let dbQuery = supabase
-    .from('poc_calls_view')
+    .from('calls_view')
     .select('cx_call_id, direction, started_at, duration_seconds, sentiment_label, call_outcome, outreach_outcome, key_topic, transcript_english, agent_name, customer_number, analysis_summary')
-    .eq('agent_key', agentKey)
+    .eq('project_key', agentKey)
     .eq('tenant_id', tenantId)
     .or(`transcript_english.ilike.%${query}%,key_topic.ilike.%${query}%,analysis_summary.ilike.%${query}%`)
     .order('started_at', { ascending: false })
@@ -564,22 +740,22 @@ async function searchCalls(agentKey, tenantId, query, options = {}) {
  */
 async function getIngestStats(agentKey, tenantId) {
   const { count: totalCount } = await supabase
-    .from('poc_call_records')
+    .from('call_records')
     .select('*', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
+    .eq('project_key', agentKey)
     .eq('tenant_id', tenantId);
 
   const { count: queuedCount } = await supabase
-    .from('poc_call_records')
+    .from('call_records')
     .select('*', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
+    .eq('project_key', agentKey)
     .eq('tenant_id', tenantId)
     .is('skip_reason', null);
 
   const { count: skippedCount } = await supabase
-    .from('poc_call_records')
+    .from('call_records')
     .select('*', { count: 'exact', head: true })
-    .eq('agent_key', agentKey)
+    .eq('project_key', agentKey)
     .eq('tenant_id', tenantId)
     .not('skip_reason', 'is', null);
 
@@ -590,8 +766,9 @@ async function getIngestStats(agentKey, tenantId) {
 // AGGREGATION — compute KPIs + chart data from analyzed calls
 // ═══════════════════════════════════════════════════════════════
 
-async function aggregateAgent(agentKey, tenantId) {
-  logger.info(`Aggregating analytics for agent=${agentKey}...`);
+async function aggregateAgent(agentKey, tenantId, options = {}) {
+  const { batchId = null, projectId = null } = options;
+  logger.info(`Aggregating analytics for agent=${agentKey}, batch=${batchId ?? 'all'}...`);
 
   // Supabase default limit is 1000 rows — must paginate to get all
   const allCalls = [];
@@ -600,12 +777,16 @@ async function aggregateAgent(agentKey, tenantId) {
   let hasMore = true;
 
   while (hasMore) {
-    const { data, error } = await supabase
-      .from('poc_calls_view')
+    let q = supabase
+      .from('calls_view')
       .select('*')
-      .eq('agent_key', agentKey)
+      .eq('project_key', agentKey)
       .eq('tenant_id', tenantId)
       .range(from, from + PAGE_SIZE - 1);
+
+    if (batchId) q = q.eq('batch_id', batchId);
+
+    const { data, error } = await q;
 
     if (error) throw error;
     if (!data || data.length === 0) { hasMore = false; break; }
@@ -729,10 +910,12 @@ async function aggregateAgent(agentKey, tenantId) {
     percentage: outbound.length > 0 ? Math.round((count / outbound.length) * 100) : 0,
   })).sort((a, b) => b.count - a.count);
 
-  // ── UPSERT into poc_agent_analytics ────────────────────────
+  // ── UPSERT into project_analytics ───────────────────────
   const row = {
-    agent_key: agentKey,
-    tenant_id: tenantId,
+    project_key: agentKey,
+    tenant_id:  tenantId,
+    project_id: projectId ?? null,
+    batch_id:   batchId   ?? null,
     computed_at: new Date().toISOString(),
     total_calls: allCalls.length,
     calls_answered: answered.length,
@@ -758,9 +941,19 @@ async function aggregateAgent(agentKey, tenantId) {
       : 0,
   };
 
-  const { error: upsertErr } = await supabase
-    .from('poc_agent_analytics')
-    .upsert(row, { onConflict: 'agent_key,tenant_id' });
+  let upsertErr;
+  if (batchId) {
+    // Per-batch row: delete any existing row for this batch then insert fresh
+    await supabase.from('project_analytics').delete().eq('batch_id', batchId);
+    const { error } = await supabase.from('project_analytics').insert(row);
+    upsertErr = error;
+  } else {
+    // Legacy / all-batches-combined row: upsert on agent+tenant key
+    const { error } = await supabase
+      .from('project_analytics')
+      .upsert(row, { onConflict: 'project_key,tenant_id' });
+    upsertErr = error;
+  }
 
   if (upsertErr) throw upsertErr;
 
@@ -780,14 +973,14 @@ async function aggregateAgent(agentKey, tenantId) {
 async function updateAnalysisProgress(agentKey, tenantId) {
   const status = await getAnalysisStatus(agentKey, tenantId);
   await supabase
-    .from('poc_agent_analytics')
+    .from('project_analytics')
     .upsert({
-      agent_key: agentKey,
+      project_key: agentKey,
       tenant_id: tenantId,
       total_analysed: status.total_analyzed,
       analysis_pct: status.analysis_pct,
       computed_at: new Date().toISOString(),
-    }, { onConflict: 'agent_key,tenant_id' });
+    }, { onConflict: 'project_key,tenant_id' });
 }
 
 module.exports = {
